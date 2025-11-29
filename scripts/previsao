@@ -1,0 +1,133 @@
+import pandas as pd
+import datetime as dt
+import pandas_datareader.data as web
+from pmdarima import auto_arima
+import plotly.graph_objects as go
+import yfinance as yf
+import requests
+import io
+
+
+# =========================================================
+# 1. Baixar dados de forma robusta (3 métodos)
+# =========================================================
+def baixar_msft():
+    inicio = "2020-01-01"
+
+    # -------- 1) TENTATIVA COM YFINANCE --------
+    print("Tentando baixar com yfinance...")
+    try:
+        dados = yf.download("MSFT", start=inicio, auto_adjust=False)
+        if ("Close" in dados.columns) and (len(dados) > 1000):
+            print("Dados obtidos com sucesso via yfinance.")
+            s = dados["Close"]
+            s.name = "Close"
+            return s
+        print("⚠ yfinance retornou estrutura inválida.")
+    except Exception as e:
+        print(f"Erro no yfinance: {e}")
+
+    # -------- 2) TENTATIVA COM DATAREADER --------
+    print("Tentando baixar com pandas-datareader...")
+    try:
+        inicio_dt = dt.datetime(2020, 1, 1)
+        fim_dt = dt.datetime.today()
+        dados = web.DataReader("MSFT", "yahoo", inicio_dt, fim_dt)
+        print("Dados obtidos com pandas-datareader.")
+        return dados["Close"].dropna()
+    except Exception as e:
+        print(f"Erro no datareader: {e}")
+
+    # -------- 3) TENTATIVA FINAL VIA REQUESTS (Yahoo API) --------
+    print("Tentando baixar dados via API direta do Yahoo (fallback final)...")
+    try:
+        url = f"https://query1.finance.yahoo.com/v7/finance/download/MSFT?period1=946684800&period2=9999999999&interval=1d&events=history"
+        resp = requests.get(url)
+        dados = pd.read_csv(io.StringIO(resp.text))
+        print("Dados obtidos via API do Yahoo.")
+        return dados.set_index("Date")["Close"].astype(float)
+    except Exception as e:
+        raise Exception(f"Falha geral ao baixar dados: {e}")
+
+
+# =========================================================
+# 2. Baixar dados garantindo sucesso
+# =========================================================
+dados = baixar_msft()
+dados = dados.squeeze()  # garante Series
+
+print(f"\nRegistros carregados: {len(dados)}")
+print(dados.tail())
+
+
+# =========================================================
+# 3. Preparar série temporal com frequência diária útil (B)
+# =========================================================
+ts_dados = pd.Series(dados.astype(float))  # força Series
+ts_dados.index = pd.to_datetime(ts_dados.index)
+ts_dados = ts_dados.asfreq("B").ffill()
+
+
+# =========================================================
+# 4. Ajustar ARIMA
+# =========================================================
+print("\nAjustando modelo ARIMA...")
+modelo = auto_arima(ts_dados, seasonal=False, trace=False)
+
+previsao, conf = modelo.predict(n_periods=30, return_conf_int=True)
+
+datas_futuras = pd.date_range(
+    start=ts_dados.index[-1] + pd.Timedelta(days=1),
+    periods=30,
+    freq="B"
+)
+
+# =========================================================
+# 5. Criar gráfico interativo
+# =========================================================
+fig = go.Figure()
+
+# Histórico
+fig.add_trace(go.Scatter(
+    x=ts_dados.index,
+    y=ts_dados.values,
+    mode='lines',
+    name='Histórico'
+))
+
+# Previsão
+fig.add_trace(go.Scatter(
+    x=datas_futuras,
+    y=previsao,
+    mode='lines',
+    name='Previsão',
+    line=dict(color='red')
+))
+
+# Intervalo de confiança
+fig.add_trace(go.Scatter(
+    x=datas_futuras,
+    y=conf[:, 0],
+    mode='lines',
+    line=dict(width=0),
+    showlegend=False
+))
+
+fig.add_trace(go.Scatter(
+    x=datas_futuras,
+    y=conf[:, 1],
+    mode='lines',
+    fill='tonexty',
+    fillcolor='rgba(255,0,0,0.2)',
+    line=dict(width=0),
+    showlegend=False
+))
+
+fig.update_layout(
+    title="Previsão dos valores de fechamento da Microsoft",
+    xaxis_title="Data",
+    yaxis_title="Preço de Fechamento (USD)",
+    template="plotly_white"
+)
+
+fig.show()
