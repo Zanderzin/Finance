@@ -1,133 +1,173 @@
-import pandas as pd
-import datetime as dt
-import pandas_datareader.data as web
-from pmdarima import auto_arima
-import plotly.graph_objects as go
+
 import yfinance as yf
-import requests
-import io
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from curl_cffi import requests as cffi_requests  # <- NÃO usar 'requests' padrão
+import certifi
+print(certifi.where())
 
+tickers = ["VALE3.SA", "PETR4.SA", "AAPL", "MSFT", "ITUB4.SA"]
 
-# =========================================================
-# 1. Baixar dados de forma robusta (3 métodos)
-# =========================================================
-def baixar_msft():
-    inicio = "2020-01-01"
+# Sessão compatível com yfinance
+session = cffi_requests.Session(impersonate="chrome")
 
-    # -------- 1) TENTATIVA COM YFINANCE --------
-    print("Tentando baixar com yfinance...")
-    try:
-        dados = yf.download("MSFT", start=inicio, auto_adjust=False)
-        if ("Close" in dados.columns) and (len(dados) > 1000):
-            print("Dados obtidos com sucesso via yfinance.")
-            s = dados["Close"]
-            s.name = "Close"
-            return s
-        print("⚠ yfinance retornou estrutura inválida.")
-    except Exception as e:
-        print(f"Erro no yfinance: {e}")
+# CASO 1: usar o bundle de CAs do certifi (Mozilla)
+session.verify = certifi.where()
 
-    # -------- 2) TENTATIVA COM DATAREADER --------
-    print("Tentando baixar com pandas-datareader...")
-    try:
-        inicio_dt = dt.datetime(2020, 1, 1)
-        fim_dt = dt.datetime.today()
-        dados = web.DataReader("MSFT", "yahoo", inicio_dt, fim_dt)
-        print("Dados obtidos com pandas-datareader.")
-        return dados["Close"].dropna()
-    except Exception as e:
-        print(f"Erro no datareader: {e}")
+# CASO 2: se houver proxy corporativo com certificado interno,
+# use seu bundle próprio (incluindo o certificado da empresa):
+# session.verify = r"C:\caminho\meu_bundle_com_cert_interno.pem"
 
-    # -------- 3) TENTATIVA FINAL VIA REQUESTS (Yahoo API) --------
-    print("Tentando baixar dados via API direta do Yahoo (fallback final)...")
-    try:
-        url = f"https://query1.finance.yahoo.com/v7/finance/download/MSFT?period1=946684800&period2=9999999999&interval=1d&events=history"
-        resp = requests.get(url)
-        dados = pd.read_csv(io.StringIO(resp.text))
-        print("Dados obtidos via API do Yahoo.")
-        return dados.set_index("Date")["Close"].astype(float)
-    except Exception as e:
-        raise Exception(f"Falha geral ao baixar dados: {e}")
-
-
-# =========================================================
-# 2. Baixar dados garantindo sucesso
-# =========================================================
-dados = baixar_msft()
-dados = dados.squeeze()  # garante Series
-
-print(f"\nRegistros carregados: {len(dados)}")
-print(dados.tail())
-
-
-# =========================================================
-# 3. Preparar série temporal com frequência diária útil (B)
-# =========================================================
-ts_dados = pd.Series(dados.astype(float))  # força Series
-ts_dados.index = pd.to_datetime(ts_dados.index)
-ts_dados = ts_dados.asfreq("B").ffill()
-
-
-# =========================================================
-# 4. Ajustar ARIMA
-# =========================================================
-print("\nAjustando modelo ARIMA...")
-modelo = auto_arima(ts_dados, seasonal=False, trace=False)
-
-previsao, conf = modelo.predict(n_periods=30, return_conf_int=True)
-
-datas_futuras = pd.date_range(
-    start=ts_dados.index[-1] + pd.Timedelta(days=1),
-    periods=30,
-    freq="B"
+dados = yf.download(
+    tickers,
+    period="5y",
+    interval="1d",
+    auto_adjust=True,
+    threads=True,
+    session=session     # <- agora é 'curl_cffi' e o yfinance aceita
 )
 
-# =========================================================
-# 5. Criar gráfico interativo
-# =========================================================
-fig = go.Figure()
+close = dados["Close"].ffill().dropna(how="all")
+print(close.tail())
 
-# Histórico
-fig.add_trace(go.Scatter(
-    x=ts_dados.index,
-    y=ts_dados.values,
-    mode='lines',
-    name='Histórico'
-))
 
-# Previsão
-fig.add_trace(go.Scatter(
-    x=datas_futuras,
-    y=previsao,
-    mode='lines',
-    name='Previsão',
-    line=dict(color='red')
-))
+# Lidando com faltas: forward-fill e drop de linhas totalmente vazias
+close = close.ffill().dropna(how="all")
 
-# Intervalo de confiança
-fig.add_trace(go.Scatter(
-    x=datas_futuras,
-    y=conf[:, 0],
-    mode='lines',
-    line=dict(width=0),
-    showlegend=False
-))
 
-fig.add_trace(go.Scatter(
-    x=datas_futuras,
-    y=conf[:, 1],
-    mode='lines',
-    fill='tonexty',
-    fillcolor='rgba(255,0,0,0.2)',
-    line=dict(width=0),
-    showlegend=False
-))
+# Escolha um ticker para começar
+ticker = "PETR4.SA"
+serie = close[ticker].dropna()
 
-fig.update_layout(
-    title="Previsão dos valores de fechamento da Microsoft",
-    xaxis_title="Data",
-    yaxis_title="Preço de Fechamento (USD)",
-    template="plotly_white"
+plt.figure(figsize=(10,4))
+plt.plot(serie, label=f"Close - {ticker}")
+plt.title(f"Preço de Fechamento - {ticker}")
+plt.xlabel("Data")
+plt.ylabel("Preço")
+plt.legend()
+plt.show()
+
+from statsmodels.tsa.stattools import adfuller
+
+def teste_adf(x):
+    x = x.dropna()
+    resultado = adfuller(x)
+    print("ADF:", resultado[0])
+    print("p-valor:", resultado[1])
+    # p < 0.05 sugere estacionaridade
+
+print("Teste ADF - Preço (não estacionário esperado)")
+teste_adf(serie)
+
+# Diferenciação (d=1)
+serie_diff = serie.diff().dropna()
+print("\nTeste ADF - Diferenciada (espera-se mais estacionária)")
+teste_adf(serie_diff)
+
+# Alternativa: Retorno percentual diário
+retornos = serie.pct_change().dropna()
+print("\nTeste ADF - Retornos %")
+teste_adf(retornos)
+
+
+# Ex.: últimos 90 dias para teste
+h_test = 90
+train = serie[:-h_test]
+test  = serie[-h_test:]
+
+
+
+import pmdarima as pm
+
+# Caso você queira modelar preços com d=1 (auto_arima decide d):
+modelo_auto = pm.auto_arima(
+    train,             # use a série original; ele tenta achar d
+    seasonal=False,    # mude para True se quiser SARIMA
+    stepwise=True,
+    information_criterion="aic",
+    error_action="ignore",
+    max_p=5, max_q=5, max_d=2
 )
 
-fig.show()
+print(modelo_auto.summary())
+ordem = modelo_auto.order  # (p,d,q)
+print("Ordem sugerida:", ordem)
+
+
+# Modelando retornos (d=0)
+ret_train = retornos[:-h_test]
+ret_test  = retornos[-h_test:]
+
+modelo_ret = pm.auto_arima(ret_train, seasonal=False, stepwise=True)
+p,d,q = modelo_ret.order
+
+ajustado_ret = ARIMA(ret_train, order=(p,d,q)).fit()
+pred_ret = ajustado_ret.forecast(steps=len(ret_test))
+
+# Reconstruir preço a partir de retornos previstos:
+preco_base = train.iloc[-1]
+preco_prev = [preco_base]
+for r in pred_ret:
+    preco_prev.append(preco_prev[-1] * (1 + r))
+preco_prev = pd.Series(preco_prev[1:], index=test.index)
+
+mae  = mean_absolute_error(test, preco_prev)
+rmse = mean_squared_error(test, preco_prev, squared=False)
+mape = (np.abs((test - preco_prev) / test).mean())*100
+print(f"[Retornos] MAE: {mae:.4f} | RMSE: {rmse:.4f} | MAPE: {mape:.2f}%")
+
+plt.figure(figsize=(10,4))
+plt.plot(train.index, train, label="Treino")
+plt.plot(test.index,  test,  label="Real (Teste)")
+plt.plot(test.index,  preco_prev, label="Prev (via retornos)")
+plt.title(f"ARIMA({p},{d},{q}) sobre Retornos - {ticker}")
+plt.xlabel("Data")
+plt.ylabel("Preço")
+plt.legend()
+plt.show()
+
+
+N = 30  # próximos 30 dias úteis
+modelo_full = ARIMA(serie, order=ordem).fit()
+prev_futuro = modelo_full.forecast(steps=N)
+
+print(prev_futuro.head())
+
+plt.figure(figsize=(10,4))
+plt.plot(serie.index, serie, label="Histórico")
+plt.plot(pd.date_range(serie.index[-1], periods=N+1, freq="B")[1:], prev_futuro, 
+         label="Previsão (Próximos dias úteis)")
+plt.title(f"Previsão ARIMA({p},{d},{q}) - {ticker}")
+plt.xlabel("Data")
+plt.ylabel("Preço")
+plt.legend()
+plt.show()
+
+
+resultados = []
+
+for tk in tickers:
+    s = close[tk].dropna()
+    # auto_arima encontra a ordem
+    mdl_auto = pm.auto_arima(s, seasonal=False, stepwise=True, max_p=5, max_q=5, max_d=2)
+    p,d,q = mdl_auto.order
+    mdl = ARIMA(s, order=(p,d,q)).fit()
+    prev = mdl.forecast(steps=10)  # próximos 10 dias úteis (valores previstos)
+    resultados.append({
+        "ticker": tk,
+        "ordem": (p,d,q),
+        "ultimo_preco": float(s.iloc[-1]),
+        "previsoes": prev
+    })
+
+# Salvar previsões em CSV simples
+linhas = []
+for r in resultados:
+    for dt, val in r["previsoes"].items():
+        linhas.append({"ticker": r["ticker"], "data": dt, "preco_previsto": val})
+
+df_prev = pd.DataFrame(linhas)
+df_prev.to_csv("previsoes_arima.csv", index=False)
+print("Arquivo criado: previsoes_arima.csv")
+
